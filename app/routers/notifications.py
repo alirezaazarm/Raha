@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Optional
 from datetime import datetime, timezone
@@ -9,11 +10,17 @@ from app.database import get_database
 from app.dependencies import get_current_user, require_admin
 from app.models.user import UserModel
 from app.models.notification import Notification, NotificationState
-from app.services.notifications import broadcast as broadcast_service
+from app.services.notifications import (
+    broadcast as broadcast_service,
+    create_broadcast_job,
+    resolve_broadcast_targets,
+    run_broadcast_job,
+)
 from app.config import get_settings, Settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_background_tasks: set[asyncio.Task] = set()
 
 
 @router.get(
@@ -182,6 +189,76 @@ async def clear_notifications(
 
 
 @router.post(
+    "/admin/announcements/preview",
+    summary="Preview recipient count for a broadcast (dry-run, admin)",
+)
+async def preview_announcement(
+    payload: dict,
+    _admin: UserModel = Depends(require_admin),
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Return the exact number of matching recipients without sending anything."""
+    target = payload.get("target", "all")
+    joined_preset = payload.get("joined_preset")
+    joined_from = payload.get("joined_from")
+    joined_to = payload.get("joined_to")
+
+    try:
+        target_ids = await resolve_broadcast_targets(
+            db,
+            target,
+            settings=settings,
+            joined_preset=joined_preset,
+            joined_from=joined_from,
+            joined_to=joined_to,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return {"total": len(target_ids), "target": target}
+
+
+@router.get(
+    "/admin/announcements",
+    summary="List recent broadcast jobs (admin)",
+)
+async def list_announcements(
+    limit: int = Query(default=10, ge=1, le=50),
+    _admin: UserModel = Depends(require_admin),
+    db: AsyncIOMotorDatabase = Depends(get_database),
+) -> list[dict]:
+    cursor = db.broadcast_jobs.find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
+    items = []
+    async for doc in cursor:
+        if isinstance(doc.get("created_at"), datetime):
+            doc["created_at"] = doc["created_at"].isoformat()
+        if isinstance(doc.get("completed_at"), datetime):
+            doc["completed_at"] = doc["completed_at"].isoformat()
+        items.append(doc)
+    return items
+
+
+@router.get(
+    "/admin/announcements/{job_id}",
+    summary="Get status and progress of a broadcast job (admin)",
+)
+async def get_announcement_status(
+    job_id: str,
+    _admin: UserModel = Depends(require_admin),
+    db: AsyncIOMotorDatabase = Depends(get_database),
+) -> dict:
+    doc = await db.broadcast_jobs.find_one({"job_id": job_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Broadcast job not found")
+    if isinstance(doc.get("created_at"), datetime):
+        doc["created_at"] = doc["created_at"].isoformat()
+    if isinstance(doc.get("completed_at"), datetime):
+        doc["completed_at"] = doc["completed_at"].isoformat()
+    return doc
+
+
+@router.post(
     "/admin/announcements",
     summary="Create a broadcast announcement (admin)",
 )
@@ -192,13 +269,18 @@ async def create_announcement(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     """Create and broadcast an announcement to target users.
-    Payload: { title, message, target, send_as_notification, send_via_telegram }
+    Payload: { title, message, target, send_as_notification, send_via_telegram,
+               joined_preset?, joined_from?, joined_to?, async_mode? }
     """
     title = payload.get("title", "Announcement")
     message = payload.get("message", "")
     target = payload.get("target", "all")
     send_as_notification = payload.get("send_as_notification", True)
     send_via_telegram = payload.get("send_via_telegram", True)
+    joined_preset = payload.get("joined_preset")
+    joined_from = payload.get("joined_from")
+    joined_to = payload.get("joined_to")
+    async_mode = bool(payload.get("async_mode", False))
 
     if not message:
         raise HTTPException(status_code=400, detail="Message is required")
@@ -208,12 +290,68 @@ async def create_announcement(
 
     bot_token = settings.BOT_TOKEN if send_via_telegram else None
 
-    result = await broadcast_service(
-        db, bot_token,
-        title=title,
-        message=message,
-        target=target,
-        send_as_notification=send_as_notification,
-        send_via_telegram=send_via_telegram,
-    )
+    if async_mode:
+        try:
+            target_ids = await resolve_broadcast_targets(
+                db,
+                target,
+                settings=settings,
+                joined_preset=joined_preset,
+                joined_from=joined_from,
+                joined_to=joined_to,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        job = await create_broadcast_job(
+            db,
+            title=title,
+            message=message,
+            target=target,
+            total=len(target_ids),
+            send_as_notification=send_as_notification,
+            send_via_telegram=send_via_telegram,
+            joined_preset=joined_preset,
+            joined_from=joined_from,
+            joined_to=joined_to,
+        )
+        if target_ids:
+            task = asyncio.create_task(
+                run_broadcast_job(
+                    db,
+                    bot_token,
+                    job["job_id"],
+                    title=title,
+                    message=message,
+                    target=target,
+                    target_ids=target_ids,
+                    send_as_notification=send_as_notification,
+                    send_via_telegram=send_via_telegram,
+                )
+            )
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+
+        if isinstance(job.get("created_at"), datetime):
+            job["created_at"] = job["created_at"].isoformat()
+        if isinstance(job.get("completed_at"), datetime):
+            job["completed_at"] = job["completed_at"].isoformat()
+        return job
+
+    try:
+        result = await broadcast_service(
+            db,
+            bot_token,
+            title=title,
+            message=message,
+            target=target,
+            send_as_notification=send_as_notification,
+            send_via_telegram=send_via_telegram,
+            settings=settings,
+            joined_preset=joined_preset,
+            joined_from=joined_from,
+            joined_to=joined_to,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return result

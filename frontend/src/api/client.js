@@ -155,6 +155,12 @@ export const clearReadNotifications = () =>
 // ── Admin Announcements ─────────────────────────────────────────────
 export const postAnnouncement = (payload) =>
   api.post('/api/v1/admin/announcements', payload).then(r => r.data)
+export const previewAnnouncement = (payload) =>
+  api.post('/api/v1/admin/announcements/preview', payload).then(r => r.data)
+export const getAnnouncementHistory = (limit = 10) =>
+  api.get('/api/v1/admin/announcements', { params: { limit } }).then(r => r.data)
+export const getAnnouncementStatus = (jobId) =>
+  api.get('/api/v1/admin/announcements/' + jobId).then(r => r.data)
 
 // ── Links ───────────────────────────────────────────────────────────
 export const getLinks = () =>

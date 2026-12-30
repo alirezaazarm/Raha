@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
-import client, { verifyAdminPassword, setAdminPasswordHeader, setAdminPasswordForUser, getAdminServerUsage, getAdminUserUsageHistory, getAvailableInbounds, getDefaultInboundIds, saveDefaultInboundIds, postAnnouncement, adminGetLinks, adminAddLinkSection, adminUpdateLinkSection, adminDeleteLinkSection } from '../api/client';
+import client, { verifyAdminPassword, setAdminPasswordHeader, setAdminPasswordForUser, getAdminServerUsage, getAdminUserUsageHistory, getAvailableInbounds, getDefaultInboundIds, saveDefaultInboundIds, postAnnouncement, previewAnnouncement, getAnnouncementHistory, getAnnouncementStatus, adminGetLinks, adminAddLinkSection, adminUpdateLinkSection, adminDeleteLinkSection } from '../api/client';
 import UsageHistogram from '../components/UsageHistogram';
 import { formatDateTime, formatDateShort } from '../utils/dates';
 import {
@@ -9,6 +9,7 @@ import {
   FiEdit2, FiRefreshCw, FiCheck, FiX, FiZap,
   FiSend, FiRadio, FiLock, FiEye, FiEyeOff, FiAlertCircle,
   FiLink, FiExternalLink, FiChevronDown, FiMessageSquare,
+  FiCalendar, FiClock, FiBell,
 } from 'react-icons/fi';
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
@@ -404,12 +405,20 @@ export default function Admin() {
   const [sendMsgResult, setSendMsgResult] = useState(null);
   // Broadcast
   const [broadcastMsg, setBroadcastMsg] = useState('');
-  const [broadcastTitle, setBroadcastTitle] = useState('')
-  const [sendAsNotification, setSendAsNotification] = useState(true)
-  const [sendViaTelegram, setSendViaTelegram] = useState(true)
+  const [broadcastTitle, setBroadcastTitle] = useState('');
+  const [sendAsNotification, setSendAsNotification] = useState(true);
+  const [sendViaTelegram, setSendViaTelegram] = useState(true);
   const [broadcastTarget, setBroadcastTarget] = useState('all');
+  const [joinedPreset, setJoinedPreset] = useState('');
+  const [joinedFrom, setJoinedFrom] = useState('');
+  const [joinedTo, setJoinedTo] = useState('');
+  const [previewCount, setPreviewCount] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [showMsgPreview, setShowMsgPreview] = useState(false);
   const [broadcasting, setBroadcasting] = useState(false);
   const [broadcastResult, setBroadcastResult] = useState(null);
+  const [broadcastJob, setBroadcastJob] = useState(null);
+  const [broadcastHistory, setBroadcastHistory] = useState([]);
   // Top users - shown on stats tab
   const [topFilter, setTopFilter] = useState('most_unused_traffic');
   const [topLimit, setTopLimit] = useState(5);
@@ -463,25 +472,101 @@ export default function Admin() {
     }
   };
 
+  const fetchBroadcastHistory = useCallback(async () => {
+    try {
+      const items = await getAnnouncementHistory(10);
+      setBroadcastHistory(Array.isArray(items) ? items : []);
+    } catch {
+      // ignore non-critical history error
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'broadcast') return;
+    fetchBroadcastHistory();
+  }, [activeTab, fetchBroadcastHistory]);
+
+  useEffect(() => {
+    if (activeTab !== 'broadcast') return;
+    const timer = setTimeout(async () => {
+      setPreviewLoading(true);
+      try {
+        const isJoinedRange = broadcastTarget === 'joined_range';
+        const res = await previewAnnouncement({
+          target: broadcastTarget,
+          joined_preset: isJoinedRange && joinedPreset && joinedPreset !== 'custom' ? joinedPreset : null,
+          joined_from: isJoinedRange && joinedPreset === 'custom' && joinedFrom ? joinedFrom : null,
+          joined_to: isJoinedRange && joinedPreset === 'custom' && joinedTo ? joinedTo : null,
+        });
+        setPreviewCount(res?.total ?? 0);
+      } catch {
+        setPreviewCount(null);
+      } finally {
+        setPreviewLoading(false);
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [activeTab, broadcastTarget, joinedPreset, joinedFrom, joinedTo]);
+
+  useEffect(() => {
+    if (!broadcastJob || broadcastJob.status !== 'running') return;
+    const interval = setInterval(async () => {
+      try {
+        const status = await getAnnouncementStatus(broadcastJob.job_id);
+        setBroadcastJob(status);
+        if (status.status !== 'running') {
+          setBroadcasting(false);
+          setBroadcastResult({
+            ok: status.status === 'completed',
+            data: status,
+            msg: status.error || undefined,
+          });
+          fetchBroadcastHistory();
+        }
+      } catch {
+        // transient network error; retry on next tick
+      }
+    }, 1500);
+    return () => clearInterval(interval);
+  }, [broadcastJob, fetchBroadcastHistory]);
+
   const handleBroadcast = async () => {
     if (!broadcastMsg.trim()) return;
-    if (!window.confirm(`Send broadcast to "${broadcastTarget}" group? This cannot be undone.`)) return;
+    const labelMap = {
+      all: 'All Users',
+      active_configs: 'Active Configs',
+      unpaid_loans: 'Unpaid Loans',
+      joined_range: 'Joined Date Filter',
+    };
+    const countText = previewCount !== null ? ` (${previewCount} recipients)` : '';
+    if (!window.confirm(`Send broadcast to "${labelMap[broadcastTarget] || broadcastTarget}"${countText}? This cannot be undone.`)) return;
     setBroadcasting(true);
     setBroadcastResult(null);
+    setBroadcastJob(null);
     try {
-const data = await postAnnouncement({
-          title: broadcastTitle.trim() || 'Announcement',
-          message: broadcastMsg.trim(),
-          target: broadcastTarget,
-          send_as_notification: sendAsNotification,
-          send_via_telegram: sendViaTelegram,
-        });
-      setBroadcastResult({ ok: true, data });
+      const isJoinedRange = broadcastTarget === 'joined_range';
+      const data = await postAnnouncement({
+        title: broadcastTitle.trim() || 'Announcement',
+        message: broadcastMsg.trim(),
+        target: broadcastTarget,
+        send_as_notification: sendAsNotification,
+        send_via_telegram: sendViaTelegram,
+        joined_preset: isJoinedRange && joinedPreset && joinedPreset !== 'custom' ? joinedPreset : null,
+        joined_from: isJoinedRange && joinedPreset === 'custom' && joinedFrom ? joinedFrom : null,
+        joined_to: isJoinedRange && joinedPreset === 'custom' && joinedTo ? joinedTo : null,
+        async_mode: true,
+      });
       setBroadcastMsg('');
       setBroadcastTitle('');
+      if (data?.status === 'running' && data?.job_id) {
+        setBroadcastJob(data);
+      } else {
+        setBroadcastResult({ ok: true, data });
+        setBroadcasting(false);
+        fetchBroadcastHistory();
+      }
     } catch (err) {
       setBroadcastResult({ ok: false, msg: err.response?.data?.detail || 'Broadcast failed' });
-    } finally {
       setBroadcasting(false);
     }
   };
@@ -1644,63 +1729,201 @@ const data = await postAnnouncement({
       {activeTab === "broadcast" && (
         <div className="space-y-4 animate-in fade-in slide-in-from-bottom-4 duration-500">
           <Card>
-            <SectionHeader title="Broadcast" icon={FiRadio} />
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 gap-1.5">
-                {[
-                  { value: 'all', label: 'All Users', color: 'emerald' },
-                  { value: 'unpaid_loans', label: 'Unpaid Loans', color: 'rose' },
-                  { value: 'active_configs', label: 'Active Configs', color: 'blue' }
-                ].map(opt => (
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <div className="w-1 h-4 bg-emerald-500 rounded-full" />
+                <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                  <FiRadio className="text-emerald-500" />
+                  Broadcast
+                </h2>
+              </div>
+              <div className="px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold flex items-center gap-1.5">
+                <FiUsers size={12} />
+                {previewLoading ? '...' : previewCount === null ? '—' : `${previewCount} recipients`}
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              {/* Step 1: Audience */}
+              <div>
+                <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
+                  Audience
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { value: 'all', label: 'All Users', desc: 'Every registered user', active: 'border-emerald-500/60 bg-emerald-500/10 text-emerald-400' },
+                    { value: 'active_configs', label: 'Active Configs', desc: 'Enabled VPN clients', active: 'border-blue-500/60 bg-blue-500/10 text-blue-400' },
+                    { value: 'unpaid_loans', label: 'Unpaid Loans', desc: 'Pending repayment', active: 'border-rose-500/60 bg-rose-500/10 text-rose-400' },
+                    { value: 'joined_range', label: 'Joined Date', desc: 'By signup window', active: 'border-amber-500/60 bg-amber-500/10 text-amber-400' },
+                  ].map(opt => {
+                    const isActive = broadcastTarget === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setBroadcastTarget(opt.value);
+                          if (opt.value === 'joined_range' && !joinedPreset) {
+                            setJoinedPreset('7d');
+                          }
+                        }}
+                        className={`p-3 rounded-xl border text-start transition-all ${
+                          isActive
+                            ? opt.active
+                            : 'border-slate-700 bg-slate-900/40 text-slate-200 hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{opt.label}</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{opt.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: Join date filter (only for Joined Date audience) */}
+              {broadcastTarget === 'joined_range' && (
+              <div className="p-3 rounded-xl bg-slate-900/50 border border-slate-700/80 space-y-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                  <FiCalendar size={12} className="text-amber-400" />
+                  <span>Join Date Filter</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { value: '1d', label: 'Last 24h' },
+                    { value: '7d', label: 'Last 7 days' },
+                    { value: '30d', label: 'Last 30 days' },
+                    { value: 'custom', label: 'Custom range' },
+                  ].map(p => (
+                    <button
+                      key={p.value}
+                      type="button"
+                      onClick={() => setJoinedPreset(p.value)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-all ${
+                        joinedPreset === p.value
+                          ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                          : 'bg-slate-800/70 border-slate-700 text-slate-400 hover:text-white hover:border-slate-600'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                {joinedPreset === 'custom' && (
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400 block mb-1">From date</span>
+                      <input
+                        type="date"
+                        value={joinedFrom}
+                        onChange={e => setJoinedFrom(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-amber-500"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400 block mb-1">To date</span>
+                      <input
+                        type="date"
+                        value={joinedTo}
+                        onChange={e => setJoinedTo(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-amber-500"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+              )}
+
+              {/* Step 3: Composer */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Message</span>
                   <button
-                    key={opt.value}
-                    onClick={() => setBroadcastTarget(opt.value)}
-                    className={`p-2.5 rounded-xl border text-start transition-all ${
-                      broadcastTarget === opt.value
-                        ? 'border-emerald-500/50 bg-emerald-500/10'
-                        : 'border-slate-700 bg-slate-900/30 hover:border-slate-600'
-                    }`}
+                    type="button"
+                    onClick={() => setShowMsgPreview(v => !v)}
+                    className="text-[11px] text-slate-400 hover:text-emerald-400 flex items-center gap-1"
                   >
-                    <div className={`text-sm font-bold ${
-                      broadcastTarget === opt.value ? 'text-emerald-400' : 'text-white'
-                    }`}>{opt.label}</div>
+                    <FiEye size={12} />
+                    {showMsgPreview ? 'Edit' : 'Preview'}
                   </button>
-                ))}
-              </div>
-              <input
-                type="text"
-                value={broadcastTitle}
-                onChange={e => setBroadcastTitle(e.target.value)}
-                placeholder="Title (optional, defaults to 'Announcement')"
-                className="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-emerald-500"
-              />
-              <textarea
-                value={broadcastMsg}
-                onChange={e => setBroadcastMsg(e.target.value)}
-                placeholder="Message… (HTML supported: <b>bold</b>)"
-                rows={4}
-                className="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-emerald-500 resize-none"
-              />
-              <div className="flex flex-col gap-2">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={sendAsNotification}
-                    onChange={e => setSendAsNotification(e.target.checked)}
-                    className="w-4 h-4 accent-emerald-500"
+                </div>
+                <input
+                  type="text"
+                  value={broadcastTitle}
+                  onChange={e => setBroadcastTitle(e.target.value)}
+                  placeholder="Title (optional, defaults to 'Announcement')"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-white text-sm focus:outline-none focus:border-emerald-500"
+                />
+                {showMsgPreview ? (
+                  <div className="bg-slate-900/80 border border-slate-700 rounded-xl p-4 min-h-[112px] space-y-1.5">
+                    <div className="text-xs font-bold text-emerald-400">
+                      {broadcastTitle.trim() || 'Announcement'}
+                    </div>
+                    <div className="text-sm text-slate-200 whitespace-pre-wrap break-words">
+                      {broadcastMsg.trim() || 'Nothing to preview yet.'}
+                    </div>
+                  </div>
+                ) : (
+                  <textarea
+                    value={broadcastMsg}
+                    onChange={e => setBroadcastMsg(e.target.value)}
+                    placeholder="Write your message… (HTML tags supported: <b>bold</b>, <i>italic</i>)"
+                    rows={4}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-emerald-500 resize-none"
                   />
-                  <span className="text-sm text-slate-300">Send as in-app notification</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={sendViaTelegram}
-                    onChange={e => setSendViaTelegram(e.target.checked)}
-                    className="w-4 h-4 accent-emerald-500"
-                  />
-                  <span className="text-sm text-slate-300">Send via Telegram</span>
-                </label>
+                )}
               </div>
+
+              {/* Step 4: Delivery Channels */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSendAsNotification(v => !v)}
+                  className={`flex items-center justify-center gap-2 p-2.5 rounded-xl border text-xs font-semibold transition-all ${
+                    sendAsNotification
+                      ? 'bg-emerald-500/10 border-emerald-500/50 text-emerald-300'
+                      : 'bg-slate-900/40 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <FiBell size={13} />
+                  In-App Notification
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSendViaTelegram(v => !v)}
+                  className={`flex items-center justify-center gap-2 p-2.5 rounded-xl border text-xs font-semibold transition-all ${
+                    sendViaTelegram
+                      ? 'bg-sky-500/10 border-sky-500/50 text-sky-300'
+                      : 'bg-slate-900/40 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <FiSend size={13} />
+                  Telegram Bot
+                </button>
+              </div>
+
+              {/* Live background job progress */}
+              {broadcastJob && broadcastJob.status === 'running' && (
+                <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-2">
+                  <div className="flex items-center justify-between text-xs text-sky-300 font-semibold">
+                    <span className="flex items-center gap-1.5">
+                      <FiClock size={12} className="animate-pulse" />
+                      Sending in background…
+                    </span>
+                    <span>{(broadcastJob.sent || 0) + (broadcastJob.failed || 0)} / {broadcastJob.total || 0}</span>
+                  </div>
+                  <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-300"
+                      style={{
+                        width: `${broadcastJob.total ? Math.min(100, Math.round((((broadcastJob.sent || 0) + (broadcastJob.failed || 0)) / broadcastJob.total) * 100)) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Final result summary */}
               {broadcastResult && (
                 <div className={`p-3 rounded-xl border text-sm ${
                   broadcastResult.ok
@@ -1708,29 +1931,76 @@ const data = await postAnnouncement({
                     : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
                 }`}>
                   {broadcastResult.ok ? (
-                    <div className="flex items-center gap-3 text-xs">
-                      <span className="font-bold">✓ Done</span>
-                      <span>Sent: {broadcastResult.data?.sent}</span>
-                      <span>Failed: {broadcastResult.data?.failed}</span>
-                      <span>Total: {broadcastResult.data?.total}</span>
+                    <div className="space-y-1">
+                      <div className="font-bold text-xs">✓ Broadcast completed</div>
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-200">
+                        <span>Total: <b>{broadcastResult.data?.total ?? 0}</b></span>
+                        <span className="text-emerald-400">Sent: <b>{broadcastResult.data?.sent ?? 0}</b></span>
+                        <span className="text-rose-400">Failed: <b>{broadcastResult.data?.failed ?? 0}</b></span>
+                        {broadcastResult.data?.telegram_sent !== undefined && (
+                          <span className="text-sky-300">TG: <b>{broadcastResult.data?.telegram_sent}</b> ok / <b>{broadcastResult.data?.telegram_failed}</b> fail</span>
+                        )}
+                      </div>
                     </div>
                   ) : (
                     <div>✗ {broadcastResult.msg}</div>
                   )}
                 </div>
               )}
+
               <Button
                 onClick={handleBroadcast}
-                disabled={broadcasting || !broadcastMsg.trim() || (!sendAsNotification && !sendViaTelegram)}
+                disabled={broadcasting || !broadcastMsg.trim() || (!sendAsNotification && !sendViaTelegram) || previewCount === 0}
                 icon={FiSend}
                 variant="primary"
                 className="w-full"
               >
-                {broadcasting ? 'Broadcasting...' : `Send Broadcast to ${broadcastTarget === 'all' ? 'All Users' : broadcastTarget === 'unpaid_loans' ? 'Users with Unpaid Loans' : 'Users with Active Configs'}`}
+                {broadcasting
+                  ? 'Sending…'
+                  : previewCount !== null
+                    ? `Send to ${previewCount} ${previewCount === 1 ? 'User' : 'Users'}`
+                    : 'Send Broadcast'}
               </Button>
             </div>
           </Card>
 
+          {/* Recent broadcast history */}
+          {broadcastHistory.length > 0 && (
+            <Card>
+              <SectionHeader title="Recent Broadcasts" icon={FiClock} />
+              <div className="space-y-2">
+                {broadcastHistory.map(job => (
+                  <div
+                    key={job.job_id}
+                    className="p-3 rounded-xl bg-slate-900/50 border border-slate-700/70 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">{job.title || 'Announcement'}</div>
+                      <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
+                        <span>{job.target}</span>
+                        {job.joined_preset && <span>• {job.joined_preset}</span>}
+                        {job.created_at && <span>• {formatDateTime(job.created_at)}</span>}
+                      </div>
+                    </div>
+                    <div className="text-end shrink-0">
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        job.status === 'completed'
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : job.status === 'running'
+                            ? 'bg-sky-500/15 text-sky-400'
+                            : 'bg-rose-500/15 text-rose-400'
+                      }`}>
+                        {job.status}
+                      </span>
+                      <div className="text-[10px] text-slate-300 mt-1">
+                        {job.sent}/{job.total} ok{job.failed > 0 ? ` • ${job.failed} fail` : ''}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
         </div>
       )}
       {activeTab === "links" && (
