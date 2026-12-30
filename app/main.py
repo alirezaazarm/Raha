@@ -71,6 +71,9 @@ async def enforce_telegram_access(request: Request, call_next):
     if request.url.path.startswith("/api/"):
         return await call_next(request)
 
+    # Telegram Desktop (WebView2/Edge/Chromium) sends a normal desktop User-Agent
+    # with no Referer, so UA/Referer filtering breaks real Telegram Desktop users.
+    # Real access control is HMAC-SHA256 init-data validation on all /api/* routes.
     if False:
         logger.warning(f"Blocked non-Telegram access: UA={user_agent}, Ref={referer}")
         return Response(content="Access Restricted to Telegram", status_code=403)

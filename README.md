@@ -54,7 +54,7 @@ Raha is a modern, high-performance VPN management system built for Telegram Mini
 
 ### 1. Clone & configure
 ```bash
-git clone https://github.com/aligholamiwm-ops/Raha.git
+git clone https://github.com/alirezaazarm/Raha.git
 cd Raha
 cp .env.example .env
 cp frontend/.env.example frontend/.env

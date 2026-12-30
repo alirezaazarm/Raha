@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -20,6 +21,18 @@ logger = logging.getLogger(__name__)
 
 
 _MAX_SANE_TIMESTAMP_MS = 253402300799000  # year 9999 in ms
+
+# Shared across requests within the worker process (ConfigService is instantiated per request).
+_shared_xui_cache: dict[str, tuple[float, list]] = {}
+_XUI_CACHE_TTL = 30.0
+
+
+def invalidate_xui_cache(base_url: Optional[str] = None) -> None:
+    """Clear the shared XUI client-list cache for one server or all servers."""
+    if base_url is None:
+        _shared_xui_cache.clear()
+    else:
+        _shared_xui_cache.pop(base_url, None)
 
 
 def _safe_from_timestamp_ms(ms: int) -> Optional[datetime]:
@@ -157,22 +170,20 @@ class ConfigService:
     def __init__(self, db: AsyncIOMotorDatabase, settings: Settings):
         self._db = db
         self._settings = settings
-        self._xui_cache: dict[str, tuple[float, list]] = {}
-        self._cache_ttl = 30  # seconds
+        self._cache_ttl = _XUI_CACHE_TTL
 
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
     async def _get_clients_cached(self, xui: AsyncXUIClient) -> list:
-        now = asyncio.get_event_loop().time()
+        now = time.monotonic()
         key = f"{xui.base_url}"
-        if key in self._xui_cache:
-            ttl, clients = self._xui_cache[key]
-            if now - ttl < self._cache_ttl:
-                return clients
-        
+        cached = _shared_xui_cache.get(key)
+        if cached is not None and (now - cached[0]) < self._cache_ttl:
+            return cached[1]
+
         clients = await xui.get_client_info()
-        self._xui_cache[key] = (now, clients)
+        _shared_xui_cache[key] = (now, clients)
         return clients
 
     # ------------------------------------------------------------------ #
@@ -237,28 +248,6 @@ class ConfigService:
                 clients = await self._get_clients_cached(xui)
                 for c in clients:
                     if c.get("uuid") == config_uuid:
-                        return c, server
-            except Exception:
-                pass
-            return None
-
-        results = await asyncio.gather(*[_search(s) for s in servers], return_exceptions=True)
-        for r in results:
-            if isinstance(r, tuple) and r[0] is not None:
-                return r
-        return None, None
-
-    async def find_client_by_email(self, email: str) -> tuple[dict, dict] | tuple[None, None]:
-        servers = self._settings.get_enabled_servers()
-        if not servers:
-            return None, None
-
-        async def _search(server: dict) -> tuple[dict, dict] | None:
-            try:
-                xui = build_xui_client(server)
-                clients = await self._get_clients_cached(xui)
-                for c in clients:
-                    if c.get("email") == email:
                         return c, server
             except Exception:
                 pass
@@ -431,6 +420,7 @@ class ConfigService:
         result = await xui.add_client_to_inbounds(resolved_inbound_ids, client_data)
         if not result.get("success"):
             raise RuntimeError(f"Failed to create config on server: {result.get('msg')}")
+        invalidate_xui_cache(xui.base_url)
 
         await self._db.users.update_one(
             {"telegram_id": telegram_id},
@@ -438,16 +428,17 @@ class ConfigService:
         )
 
         resolved_inbound_names: list[str] = []
-        try:
-            ib_map = await xui.get_inbound_map()
+        ib_map_res, sub_link_res = await asyncio.gather(
+            xui.get_inbound_map(),
+            xui.build_subscription_link(sub_id),
+            return_exceptions=True,
+        )
+        if isinstance(ib_map_res, dict):
             for ib_id in resolved_inbound_ids:
-                ib = ib_map.get(ib_id)
+                ib = ib_map_res.get(ib_id)
                 if ib:
                     resolved_inbound_names.append(ib.get("remark", f"inbound-{ib_id}"))
-        except Exception:
-            pass
-
-        sub_link = await xui.build_subscription_link(sub_id)
+        sub_link = sub_link_res if isinstance(sub_link_res, str) else ""
         response = _client_to_response(
             {
                 "uuid": config_uuid,
@@ -524,6 +515,7 @@ class ConfigService:
         result = await xui.update_client(email, client_data)
         if not result.get("success"):
             raise RuntimeError(f"Failed to toggle config: {result.get('msg')}")
+        invalidate_xui_cache(xui.base_url)
         response = _client_to_response(
             {**client, "enable": not client.get("enable", True)},
             server_name,
@@ -601,6 +593,7 @@ class ConfigService:
                     {"$inc": {"traffic_balance_gb": diff}},
                 )
             raise RuntimeError(f"XUI error: {result.get('msg')}")
+        invalidate_xui_cache(xui.base_url)
         updated_client = {
             **client,
             "email": new_email,
@@ -725,6 +718,7 @@ class ConfigService:
         result = await xui.update_client(email, client_data)
         if not result.get("success"):
             raise RuntimeError(f"Failed to regenerate key: {result.get('msg')}")
+        invalidate_xui_cache(xui.base_url)
         refreshed = {**client, "uuid": new_uuid}
         return _client_to_response(refreshed, server_name, tid or telegram_id)
 
@@ -745,6 +739,7 @@ class ConfigService:
         result = await xui.delete_client(email)
         if not result.get("success"):
             raise RuntimeError(f"Failed to delete config: {result.get('msg')}")
+        invalidate_xui_cache(xui.base_url)
         total_gb = client.get("total_gb", 0.0)
         usage_bytes = client.get("usage_up", 0) + client.get("usage_down", 0)
         used_gb = usage_bytes / (1024**3)

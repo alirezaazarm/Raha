@@ -1,6 +1,8 @@
+import asyncio
 import httpx
 import json
 import logging
+import time
 from typing import Optional, Any
 from urllib.parse import urlparse, quote
 
@@ -9,6 +11,12 @@ logger = logging.getLogger(__name__)
 _cookie_cache: dict[str, str] = {}
 _csrf_cache: dict[str, str] = {}
 _prefix_cache: dict[str, str] = {}
+_fallback_cookie_servers: set[str] = set()
+_http_clients: dict[tuple[str, int], httpx.AsyncClient] = {}
+_inbound_map_cache: dict[str, tuple[float, dict[int, dict]]] = {}
+_sub_settings_cache: dict[str, tuple[float, dict]] = {}
+_INBOUND_MAP_CACHE_TTL = 60.0
+_SUB_SETTINGS_CACHE_TTL = 300.0
 
 _MAX_SANE_TIMESTAMP_MS = 253402300799000  # year 9999 in ms
 
@@ -51,8 +59,8 @@ class AsyncXUIClient:
         self.inbound_id = inbound_id
         self.server_name = server_name
         self.api_token = (api_token or "").strip()
-        self._bearer = bool(self.api_token)
-        self._fallback_to_cookie = False
+        self._bearer = bool(self.api_token) and (server_name not in _fallback_cookie_servers)
+        self._fallback_to_cookie = server_name in _fallback_cookie_servers
         self._base_path = base_path or ""
         self.sub_uri = sub_uri
         self.sub_port = sub_port
@@ -62,7 +70,7 @@ class AsyncXUIClient:
         self._prefix = _prefix_cache.get(server_name, self._base_path)
         self._panel_settings: Optional[dict] = None
 
-    def _make_client(self, extra_headers: Optional[dict] = None) -> httpx.AsyncClient:
+    def _auth_headers(self, extra_headers: Optional[dict] = None) -> dict:
         headers = dict(_BASE_HEADERS)
         if self._bearer:
             headers["Authorization"] = f"Bearer {self.api_token}"
@@ -73,7 +81,31 @@ class AsyncXUIClient:
                 headers["X-CSRF-Token"] = self._csrf_token
         if extra_headers:
             headers.update(extra_headers)
-        return httpx.AsyncClient(headers=headers, verify=False, timeout=30, follow_redirects=False)
+        return headers
+
+    def _make_client(self, extra_headers: Optional[dict] = None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            headers=self._auth_headers(extra_headers),
+            verify=False,
+            timeout=30,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+
+    def _get_pooled_client(self) -> httpx.AsyncClient:
+        """Return a persistent pooled httpx.AsyncClient scoped to (base_url, event loop)."""
+        loop_id = id(asyncio.get_running_loop())
+        key = (self.base_url, loop_id)
+        client = _http_clients.get(key)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                verify=False,
+                timeout=30,
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            _http_clients[key] = client
+        return client
 
     async def login(self) -> str:
         if self._bearer:
@@ -122,6 +154,22 @@ class AsyncXUIClient:
                         login_resp.headers.get("set-cookie", "").split(";")[0]
                         or session_cookie
                     )
+                    # 3X-UI 3.x rotates the session cookie & CSRF token on login and
+                    # requires a post-login CSRF token for POST/PUT/DELETE endpoints.
+                    try:
+                        post_csrf_resp = await client.get(
+                            csrf_url,
+                            headers={**_BASE_HEADERS, "Cookie": session_cookie},
+                        )
+                        if post_csrf_resp.status_code == 200:
+                            post_csrf_data = post_csrf_resp.json()
+                            if post_csrf_data.get("success") and post_csrf_data.get("obj"):
+                                csrf_token = post_csrf_data["obj"]
+                                refreshed_cookie = post_csrf_resp.headers.get("set-cookie", "").split(";")[0]
+                                if refreshed_cookie:
+                                    session_cookie = refreshed_cookie
+                    except Exception:
+                        pass
                     self._prefix = prefix
                     _prefix_cache[self.server_name] = prefix
                     self._cookie = session_cookie
@@ -141,32 +189,38 @@ class AsyncXUIClient:
         if self._bearer and self._fallback_to_cookie:
             self._bearer = False
         url = f"{self.base_url}{self._prefix}{path}"
-        async with self._make_client() as client:
-            try:
-                resp = await client.request(method, url, **kwargs)
-                if resp.status_code == 401:
-                    if retry_on_401:
-                        if self._bearer and self.username:
-                            self._bearer = False
-                            self._fallback_to_cookie = True
-                            await self.login()
-                            return await self._request(
-                                method, path, retry_on_401=False, **kwargs
-                            )
-                        if not self._bearer:
-                            await self.login()
-                            return await self._request(
-                                method, path, retry_on_401=False, **kwargs
-                            )
-                if not self._bearer:
-                    if resp.status_code == 404:
+        extra_headers = kwargs.pop("headers", None)
+        client = self._get_pooled_client()
+        try:
+            resp = await client.request(
+                method, url, headers=self._auth_headers(extra_headers), **kwargs
+            )
+            if resp.status_code == 401:
+                if retry_on_401:
+                    if self._bearer and self.username:
+                        self._bearer = False
+                        self._fallback_to_cookie = True
+                        if self.server_name:
+                            _fallback_cookie_servers.add(self.server_name)
                         await self.login()
-                        url = f"{self.base_url}{self._prefix}{path}"
-                        async with self._make_client() as client2:
-                            resp = await client2.request(method, url, **kwargs)
-                return resp
-            except httpx.RequestError as exc:
-                raise RuntimeError(f"Connection error: {exc}")
+                        return await self._request(
+                            method, path, retry_on_401=False, headers=extra_headers, **kwargs
+                        )
+                    if not self._bearer:
+                        await self.login()
+                        return await self._request(
+                            method, path, retry_on_401=False, headers=extra_headers, **kwargs
+                        )
+            if not self._bearer:
+                if resp.status_code == 404:
+                    await self.login()
+                    url = f"{self.base_url}{self._prefix}{path}"
+                    resp = await client.request(
+                        method, url, headers=self._auth_headers(extra_headers), **kwargs
+                    )
+            return resp
+        except httpx.RequestError as exc:
+            raise RuntimeError(f"Connection error: {exc}")
 
     async def get_inbounds(self) -> list:
         resp = await self._request("GET", "/panel/api/inbounds/list")
@@ -183,8 +237,15 @@ class AsyncXUIClient:
         return []
 
     async def get_inbound_map(self) -> dict[int, dict]:
+        now = time.monotonic()
+        cached = _inbound_map_cache.get(self.base_url)
+        if cached is not None and (now - cached[0]) < _INBOUND_MAP_CACHE_TTL:
+            return cached[1]
         inbounds = await self.get_inbound_list()
-        return {ib["id"]: ib for ib in inbounds if "id" in ib}
+        result = {ib["id"]: ib for ib in inbounds if "id" in ib}
+        if result:
+            _inbound_map_cache[self.base_url] = (now, result)
+        return result
 
     async def get_inbound_options(self) -> list:
         resp = await self._request("GET", "/panel/api/inbounds/options")
@@ -196,12 +257,19 @@ class AsyncXUIClient:
     async def _ensure_sub_settings(self) -> None:
         if self._panel_settings is not None:
             return
+        now = time.monotonic()
+        cached = _sub_settings_cache.get(self.base_url)
+        if cached is not None and (now - cached[0]) < _SUB_SETTINGS_CACHE_TTL:
+            self._panel_settings = cached[1]
+            return
         try:
-            resp = await self._request("GET", "/panel/api/setting/all")
+            resp = await self._request("POST", "/panel/api/setting/all")
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("success"):
-                    self._panel_settings = data.get("obj") or {}
+                    settings_obj = data.get("obj") or {}
+                    self._panel_settings = settings_obj
+                    _sub_settings_cache[self.base_url] = (now, settings_obj)
                     return
         except Exception:
             pass

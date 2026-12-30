@@ -203,10 +203,19 @@ class TestBearerAuth:
 class TestCookieAuth:
     @respx.mock
     async def test_login_success(self, cookie_client):
-        csrf_route = respx.get(f"{BASE_URL}/csrf-token").respond(
-            200,
-            json={"success": True, "obj": "csrf123"},
-            headers={"set-cookie": "3x-ui=prelogin-cookie"},
+        csrf_route = respx.get(f"{BASE_URL}/csrf-token").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={"success": True, "obj": "csrf123"},
+                    headers={"set-cookie": "3x-ui=prelogin-cookie"},
+                ),
+                httpx.Response(
+                    200,
+                    json={"success": True, "obj": "csrf-postlogin"},
+                    headers={"set-cookie": "3x-ui=postlogin-cookie"},
+                ),
+            ]
         )
         login_route = respx.post(f"{BASE_URL}/login").respond(
             200,
@@ -216,7 +225,7 @@ class TestCookieAuth:
         result = await cookie_client.login()
         assert result == "3x-ui=postlogin-cookie"
         assert cookie_client._cookie == "3x-ui=postlogin-cookie"
-        assert cookie_client._csrf_token == "csrf123"
+        assert cookie_client._csrf_token == "csrf-postlogin"
         assert cookie_client._prefix == ""
 
         # Verify the login POST had correct headers and JSON body
@@ -253,10 +262,19 @@ class TestCookieAuth:
         )
         # First prefix fails CSRF, second succeeds
         respx.get(f"{BASE_URL}/csrf-token").respond(404)
-        respx.get(f"{BASE_URL}/xui/csrf-token").respond(
-            200,
-            json={"success": True, "obj": "csrf456"},
-            headers={"set-cookie": "3x-ui=cookie"},
+        respx.get(f"{BASE_URL}/xui/csrf-token").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={"success": True, "obj": "csrf456"},
+                    headers={"set-cookie": "3x-ui=cookie"},
+                ),
+                httpx.Response(
+                    200,
+                    json={"success": True, "obj": "csrf-post"},
+                    headers={"set-cookie": "3x-ui=post-cookie"},
+                ),
+            ]
         )
         respx.post(f"{BASE_URL}/xui/login").respond(
             200,
@@ -805,7 +823,7 @@ class TestGetAllSettings:
 class TestEnsureSubSettings:
     @respx.mock
     async def test_caches_settings(self, bearer_client):
-        route = respx.get(f"{BASE_URL}/panel/api/setting/all").respond(
+        route = respx.post(f"{BASE_URL}/panel/api/setting/all").respond(
             200,
             json={
                 "success": True,
@@ -826,7 +844,7 @@ class TestEnsureSubSettings:
 
     @respx.mock
     async def test_api_error_does_not_raise(self, bearer_client):
-        respx.get(f"{BASE_URL}/panel/api/setting/all").respond(500)
+        respx.post(f"{BASE_URL}/panel/api/setting/all").respond(500)
         await bearer_client._ensure_sub_settings()
         assert bearer_client._panel_settings == {}
 
@@ -834,7 +852,7 @@ class TestEnsureSubSettings:
 class TestBuildSubscriptionLink:
     @respx.mock
     async def test_with_sub_uri_from_panel(self, bearer_client):
-        respx.get(f"{BASE_URL}/panel/api/setting/all").respond(
+        respx.post(f"{BASE_URL}/panel/api/setting/all").respond(
             200,
             json={
                 "success": True,
@@ -855,7 +873,7 @@ class TestBuildSubscriptionLink:
             api_token="test",
             server_name="path-srv",
         )
-        respx.get(f"{BASE_URL}/panel/api/setting/all").respond(
+        respx.post(f"{BASE_URL}/panel/api/setting/all").respond(
             200,
             json={
                 "success": True,
@@ -871,7 +889,7 @@ class TestBuildSubscriptionLink:
 
     @respx.mock
     async def test_fallback_when_no_settings(self, bearer_client):
-        respx.get(f"{BASE_URL}/panel/api/setting/all").respond(
+        respx.post(f"{BASE_URL}/panel/api/setting/all").respond(
             200, json={"success": True, "obj": {}}
         )
         link = await bearer_client.build_subscription_link("abc123")
