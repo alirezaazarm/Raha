@@ -419,6 +419,7 @@ export default function Admin() {
   const [broadcastResult, setBroadcastResult] = useState(null);
   const [broadcastJob, setBroadcastJob] = useState(null);
   const [broadcastHistory, setBroadcastHistory] = useState([]);
+  const [expandedBroadcastId, setExpandedBroadcastId] = useState(null);
   // Top users - shown on stats tab
   const [topFilter, setTopFilter] = useState('most_unused_traffic');
   const [topLimit, setTopLimit] = useState(5);
@@ -1969,35 +1970,75 @@ export default function Admin() {
             <Card>
               <SectionHeader title="Recent Broadcasts" icon={FiClock} />
               <div className="space-y-2">
-                {broadcastHistory.map(job => (
-                  <div
-                    key={job.job_id}
-                    className="p-3 rounded-xl bg-slate-900/50 border border-slate-700/70 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-white truncate">{job.title || 'Announcement'}</div>
-                      <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
-                        <span>{job.target}</span>
-                        {job.joined_preset && <span>• {job.joined_preset}</span>}
-                        {job.created_at && <span>• {formatDateTime(job.created_at)}</span>}
-                      </div>
+                {broadcastHistory.map(job => {
+                  const isExpanded = expandedBroadcastId === job.job_id;
+                  return (
+                    <div
+                      key={job.job_id}
+                      className="rounded-xl bg-slate-900/50 border border-slate-700/70 overflow-hidden transition-colors hover:border-slate-600"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setExpandedBroadcastId(isExpanded ? null : job.job_id)}
+                        className="w-full p-3 flex items-center justify-between gap-3 text-start"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-white truncate">{job.title || 'Announcement'}</div>
+                          <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
+                            <span>{job.target}</span>
+                            {job.joined_preset && <span>• {job.joined_preset}</span>}
+                            {job.created_at && <span>• {formatDateTime(job.created_at)}</span>}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-end">
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                              job.status === 'completed'
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : job.status === 'running'
+                                  ? 'bg-sky-500/15 text-sky-400'
+                                  : 'bg-rose-500/15 text-rose-400'
+                            }`}>
+                              {job.status}
+                            </span>
+                            <div className="text-[10px] text-slate-300 mt-1">
+                              {job.sent}/{job.total} ok{job.failed > 0 ? ` • ${job.failed} fail` : ''}
+                            </div>
+                          </div>
+                          <FiChevronDown
+                            size={14}
+                            className={`text-slate-400 transition-transform ${isExpanded ? 'rotate-180 text-emerald-400' : ''}`}
+                          />
+                        </div>
+                      </button>
+                      {isExpanded && (
+                        <div className="px-3 pb-3 pt-2 border-t border-slate-700/60 space-y-2">
+                          <div className="text-xs text-slate-200 whitespace-pre-wrap break-words bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                            {job.message || '—'}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                            {job.send_as_notification && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300">In-App</span>
+                            )}
+                            {job.send_via_telegram && (
+                              <span className="px-2 py-0.5 rounded bg-sky-500/10 text-sky-300">
+                                Telegram ({job.telegram_sent ?? 0} ok / {job.telegram_failed ?? 0} fail)
+                              </span>
+                            )}
+                            {(job.joined_from || job.joined_to) && (
+                              <span>Range: {job.joined_from || '…'} → {job.joined_to || '…'}</span>
+                            )}
+                          </div>
+                          {job.error && (
+                            <div className="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg px-2.5 py-1.5">
+                              {job.error}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-end shrink-0">
-                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                        job.status === 'completed'
-                          ? 'bg-emerald-500/15 text-emerald-400'
-                          : job.status === 'running'
-                            ? 'bg-sky-500/15 text-sky-400'
-                            : 'bg-rose-500/15 text-rose-400'
-                      }`}>
-                        {job.status}
-                      </span>
-                      <div className="text-[10px] text-slate-300 mt-1">
-                        {job.sent}/{job.total} ok{job.failed > 0 ? ` • ${job.failed} fail` : ''}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </Card>
           )}
